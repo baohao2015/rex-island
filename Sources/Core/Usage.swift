@@ -279,11 +279,15 @@ struct AgySessionStatus: Equatable {
 
     private static func resetDate(from bucket: [String: Any], at: Date) -> Date? {
         for key in ["reset_time", "resetTime", "resets_at", "resetsAt"] {
-            if let text = bucket[key] as? String, let date = RexParse.date(text) { return date }
-            if let epoch = (bucket[key] as? NSNumber)?.doubleValue { return Date(timeIntervalSince1970: epoch) }
+            if let text = bucket[key] as? String, let date = RexParse.date(text) {
+                return date.timeIntervalSince1970 > 0 ? date : nil
+            }
+            if let epoch = (bucket[key] as? NSNumber)?.doubleValue {
+                return epoch > 0 ? Date(timeIntervalSince1970: epoch) : nil
+            }
         }
-        if let seconds = resetInSeconds(from: bucket) {
-            return at.addingTimeInterval(max(0, seconds))
+        if let seconds = resetInSeconds(from: bucket), seconds > 0 {
+            return at.addingTimeInterval(seconds)
         }
         return nil
     }
@@ -378,8 +382,33 @@ struct AgySessionStatus: Equatable {
         }
     }
 
+    /// Shortens verbose Antigravity tier names for the compact footer badge, e.g. "Google AI Pro" → "Pro".
+    static func shortPlan(_ raw: String?) -> String? {
+        guard var text = RexParse.nonEmpty(raw) else { return nil }
+        for prefix in ["Google AI ", "Google One AI ", "Google One ", "Antigravity ", "Gemini "] {
+            if text.lowercased().hasPrefix(prefix.lowercased()) {
+                text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        if let range = text.range(of: #"\s*(\(trial\)|trial)$"#, options: [.regularExpression, .caseInsensitive]) {
+            let trimmed = text.replacingCharacters(in: range, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { text = trimmed }
+        }
+        switch text.lowercased() {
+        case "pro": return "Pro"
+        case "ultra": return "Ultra"
+        case "plus": return "Plus"
+        case "free": return "Free"
+        case "team": return "Team"
+        case "business": return "Biz"
+        case "enterprise": return "Ent"
+        default: return RexParse.nonEmpty(text)
+        }
+    }
+
     static func currentPlan(_ sessions: [AgySessionStatus]) -> String? {
-        sessions.filter { $0.planTier != nil }.max { $0.at < $1.at }?.planTier
+        sessions.filter { $0.planTier != nil }.max { $0.at < $1.at }.flatMap { shortPlan($0.planTier) }
     }
 
     static func currentCredits(_ sessions: [AgySessionStatus]) -> Double? {

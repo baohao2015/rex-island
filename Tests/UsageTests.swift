@@ -123,6 +123,12 @@ func usageTests() {
     equal(agySnap1?.modelFamily, .claude)
     equal(agySnap1?.displayModel, "Claude Opus 5.5")
     equal(agySnap1?.planTier, "Pro")
+    equal(AgySessionStatus.shortPlan("Google AI Pro"), "Pro")
+    equal(AgySessionStatus.shortPlan("Google AI Ultra"), "Ultra")
+    equal(AgySessionStatus.shortPlan("Google AI Plus"), "Plus")
+    equal(AgySessionStatus.shortPlan("Google AI Pro (Trial)"), "Pro")
+    equal(AgySessionStatus.shortPlan("Gemini Enterprise"), "Ent")
+    equal(AgySessionStatus.shortPlan("  "), nil)
     equal(agySnap1?.conversationTitle, "支持多模型额度")
     equal(agySnap1?.aiCredits, 120)
     equal(agySnap1?.pools.map(\.id), ["gemini", "3p"])
@@ -139,17 +145,21 @@ func usageTests() {
       "block": "b-agy-2",
       "model": "GPT-OSS 120B (Medium)",
       "model_id": "gpt-oss-120b-medium",
+      "plan_tier": "Google AI Pro",
       "quota": {
-        "3p-5h": {"remaining_fraction": 0.12, "reset_in_seconds": 600}
+        "3p-5h": {"remaining_fraction": 0.12, "reset_in_seconds": 600},
+        "3p-weekly": {"remaining_fraction": 1.0, "reset_in_seconds": 0, "reset_time": "1970-01-01T00:00:00Z"}
       }
     }
     """#.utf8))!
     equal(agySnap2.modelFamily, .gpt)
+    equal(AgySessionStatus.currentPlan([agySnap1!, agySnap2]), "Pro")
+    equal(agySnap2.pools.first?.window(.weekly)?.resetsAt, nil, "epoch 0 reset_time reads as unset")
     let mergedPools = AgySessionStatus.currentPools([agySnap1!, agySnap2], now: now)
     equal(mergedPools.map(\.id), ["gemini", "3p"])
     check(abs((mergedPools[0].window(.fiveHour)?.usedPercent ?? -1) - 15.0) < 0.01, "gemini pool kept from earlier session")
     check(abs((mergedPools[1].window(.fiveHour)?.usedPercent ?? -1) - 88.0) < 0.01, "newer 3p 5h wins")
-    check(abs((mergedPools[1].window(.weekly)?.usedPercent ?? -1) - 40.0) < 0.01, "3p weekly kept from earlier session")
+    check(abs((mergedPools[1].window(.weekly)?.usedPercent ?? -1) - 0.0) < 0.01, "newer 3p weekly wins")
 
     // Antigravity transcript scanner: reads hidden .system_generated/logs/transcript.jsonl, ignores transcript_full.jsonl,
     // and separates Gemini vs non-Gemini (Claude / GPT) tokens today.
