@@ -29,8 +29,19 @@ struct AttentionCard: View {
             AgentBadge(agent: agent, size: 20)
             Text(headline).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.amber)
             if let pane {
-                Text(PaneText.place(pane).isEmpty ? PaneText.title(pane) : PaneText.place(pane))
+                Text(PaneText.place(pane).isEmpty ? PaneText.title(pane, fallbackTitle: model.agySessions[pane.id]?.conversationTitle) : PaneText.place(pane))
                     .font(.system(size: 11.5)).foregroundStyle(Theme.tertiary).lineLimit(1)
+            }
+            if agent == .agy, let session = model.agySessions[item.blockID], let label = session.displayModel {
+                let tint = session.modelFamily.isGemini ? Theme.secondary : Theme.color(for: session.modelFamily)
+                Text(label)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(tint.opacity(0.12)))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(tint.opacity(0.28), lineWidth: 0.5))
+                    .lineLimit(1)
+                    .fixedSize()
             }
             Spacer(minLength: 6)
             if !selected {
@@ -440,6 +451,9 @@ private struct WaitingBody: View {
         switch pane.status?.kind {
         case .auth: "要输入密码或登录，只能在终端里完成。"
         case .question where pane.agent == .codex: "Codex 的提问还不能在刘海里回答。"
+        case .permission where pane.agent == .agy: "Antigravity CLI 的审批需要在 Rex 终端里确认（按 y / n）。"
+        case .question where pane.agent == .agy: "Antigravity CLI 的提问需要在 Rex 终端里回答。"
+        case _ where pane.agent == .agy: "Antigravity CLI 在等你确认，需要在 Rex 里处理。"
         default: "这个请求没有经过 Rex Island 的 hook（可能还没接入），需要在 Rex 里处理。"
         }
     }

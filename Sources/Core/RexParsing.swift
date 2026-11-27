@@ -184,7 +184,11 @@ enum RexLayout {
 }
 
 enum TitleCleaner {
-    private static let generic: Set<String> = ["claude", "claude code", "codex", "codex cli", "zsh", "bash", "fish", "sh", "-zsh", "login"]
+    private static let generic: Set<String> = [
+        "claude", "claude code", "codex", "codex cli",
+        "agy", "antigravity", "antigravity cli",
+        "zsh", "bash", "fish", "sh", "-zsh", "login",
+    ]
 
     /// The topic from a terminal title: no spinner glyphs, no Codex status prefix or project suffix.
     static func topic(_ raw: String?, agent: AgentKind) -> String? {

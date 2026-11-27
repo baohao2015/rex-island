@@ -195,7 +195,7 @@ private struct EmptyState: View {
     var body: some View {
         VStack(spacing: 6) {
             Text("Rex 里还没有 agent 在跑").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.primary)
-            Text("在 Rex 里启动 claude 或 codex，它们会出现在这里。")
+            Text("在 Rex 里启动 claude、codex 或 agy，它们会出现在这里。")
                 .font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -246,12 +246,23 @@ struct PaneRow: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(PaneText.title(pane))
+                        Text(PaneText.title(pane, fallbackTitle: agySession?.conversationTitle))
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(pane.state == .idle ? Theme.secondary : Theme.primary)
                             .lineLimit(1)
                         Spacer(minLength: 6)
-                        if let context = model.claudeSessions[pane.id]?.contextPercent {
+                        if let badge = modelBadge {
+                            Text(badge.label)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(badge.tint)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(badge.tint.opacity(0.12)))
+                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(badge.tint.opacity(0.28), lineWidth: 0.5))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .help(badge.help)
+                        }
+                        if let context = contextPercent {
                             Text("ctx \(Format.percent(context))")
                                 .font(.system(size: 10.5, weight: .medium, design: .rounded))
                                 .foregroundStyle(Theme.color(forUsage: context))
@@ -289,31 +300,127 @@ struct PaneRow: View {
         .onHover { hovering = $0 }
         .help("在 Rex 里打开")
     }
+
+    private var agySession: AgySessionStatus? {
+        pane.agent == .agy ? model.agySessions[pane.id] : nil
+    }
+
+    private var contextPercent: Double? {
+        pane.agent == .agy ? agySession?.contextPercent : model.claudeSessions[pane.id]?.contextPercent
+    }
+
+    private var modelBadge: (label: String, tint: Color, help: String)? {
+        guard let session = agySession, let label = session.displayModel else { return nil }
+        let family = session.modelFamily
+        let tint = family.isGemini ? Theme.secondary : Theme.color(for: family)
+        let poolHint = family.isGemini ? "Gemini 额度通道" : "第三方（3P）额度通道"
+        return (label, tint, "Antigravity 当前模型：\(session.model ?? label)（\(poolHint)）")
+    }
 }
 
 // MARK: Usage
 
-/// Plan limits and today's tokens, one row per agent, in columns so the two rows line up.
+/// Plan limits and today's tokens, one row per provider or quota pool, aligned in one grid.
 struct UsageFooter: View {
     @ObservedObject var model: AppModel
     let actions: NotchActions
 
+    private struct FooterRow: Identifiable {
+        var id: String
+        var agent: AgentKind
+        var title: String
+        var plan: String?
+        var windows: [LimitWindow]
+        var today: TokenTotals?
+        var empty: String
+        var setup: (() -> Void)?
+        var badgeDimmed = false
+        var extraHelp: String? = nil
+
+        func window(_ span: LimitWindow.Span) -> LimitWindow? { windows.first { $0.span == span } }
+    }
+
+    private var rows: [FooterRow] {
+        var result: [FooterRow] = [
+            FooterRow(
+                id: "claude",
+                agent: .claude,
+                title: "Claude",
+                plan: model.claudeUsage?.plan,
+                windows: model.claudeUsage?.windows ?? [],
+                today: model.claudeUsage?.today,
+                empty: model.integrations.claudeStatusLine ? "等 Claude Code 下次刷新状态栏" : "接入状态栏后显示额度",
+                setup: model.integrations.claudeStatusLine ? nil : actions.openSettings
+            ),
+            FooterRow(
+                id: "codex",
+                agent: .codex,
+                title: "Codex",
+                plan: model.codexUsage?.plan,
+                windows: model.codexUsage?.windows ?? [],
+                today: model.codexUsage?.today,
+                empty: "用一次 Codex 后显示额度",
+                setup: nil
+            ),
+        ]
+
+        let showAgy = model.integrations.agyPresent
+            || model.agyUsage != nil
+            || model.board.agentPanes.contains { $0.agent == .agy }
+        if showAgy {
+            if let agy = model.agyUsage, !agy.pools.isEmpty {
+                let showPoolSuffix = agy.pools.count > 1 || agy.pools.contains(where: \.isThirdParty)
+                for (index, pool) in agy.pools.enumerated() {
+                    let creditsNote = (index == 0 ? agy.aiCredits : nil).map { "AI Credits \(Int($0.rounded()))" }
+                    let poolNote = pool.isThirdParty ? "非 Gemini（第三方）模型额度" : "Gemini 模型额度"
+                    let helpParts = [poolNote, creditsNote].compactMap { $0 }
+                    result.append(FooterRow(
+                        id: "agy:\(pool.id)",
+                        agent: .agy,
+                        title: showPoolSuffix ? "Agy · \(pool.label)" : "Agy",
+                        plan: index == 0 ? agy.plan : nil,
+                        windows: pool.windows,
+                        today: pool.today,
+                        empty: pool.isThirdParty ? "暂未返回 3P 额度" : "等 Antigravity 下次刷新状态栏",
+                        setup: nil,
+                        badgeDimmed: index > 0,
+                        extraHelp: helpParts.joined(separator: " · ")
+                    ))
+                }
+            } else {
+                result.append(FooterRow(
+                    id: "agy",
+                    agent: .agy,
+                    title: "Agy",
+                    plan: model.agyUsage?.plan,
+                    windows: model.agyUsage?.windows ?? [],
+                    today: model.agyUsage?.today,
+                    empty: model.integrations.agyStatusLine ? "等 Antigravity 下次刷新状态栏" : "接入状态栏后显示额度",
+                    setup: model.integrations.agyStatusLine ? nil : actions.openSettings,
+                    extraHelp: model.agyUsage?.aiCredits.map { "AI Credits \(Int($0.rounded()))" }
+                ))
+            }
+        }
+        return result
+    }
+
     var body: some View {
+        let currentRows = rows
         VStack(spacing: 8) {
             Rectangle().fill(Theme.hairline).frame(height: 1)
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 // Limits in a grid on the left, today's tokens pinned right; fixed row heights keep the two in step.
                 HStack(alignment: .top, spacing: 8) {
                     Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: Self.rowSpacing) {
-                        row(.claude, model.claudeUsage, now: context.date,
-                            empty: model.integrations.claudeStatusLine ? "等 Claude Code 下次刷新状态栏" : "接入状态栏后显示额度",
-                            setup: model.integrations.claudeStatusLine ? nil : actions.openSettings)
-                        row(.codex, model.codexUsage, now: context.date, empty: "用一次 Codex 后显示额度", setup: nil)
+                        ForEach(currentRows) { item in
+                            row(item, now: context.date)
+                        }
                     }
                     Spacer(minLength: 0)
                     VStack(alignment: .trailing, spacing: Self.rowSpacing) {
-                        today(model.claudeUsage)
-                        today(model.codexUsage)
+                        ForEach(currentRows) { item in
+                            today(item.today, extraHelp: item.extraHelp)
+                        }
                     }
                 }
             }
@@ -322,12 +429,13 @@ struct UsageFooter: View {
     }
 
     @ViewBuilder
-    private func row(_ agent: AgentKind, _ usage: ProviderUsage?, now: Date, empty: String, setup: (() -> Void)?) -> some View {
+    private func row(_ item: FooterRow, now: Date) -> some View {
         GridRow(alignment: .center) {
             HStack(spacing: 6) {
-                AgentBadge(agent: agent, size: 16)
-                Text(agent == .claude ? "Claude" : "Codex").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.primary)
-                if let plan = usage?.plan {
+                AgentBadge(agent: item.agent, size: 16)
+                    .opacity(item.badgeDimmed ? 0.55 : 1)
+                Text(item.title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.primary)
+                if let plan = item.plan {
                     Text(plan).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.tertiary)
                         .padding(.horizontal, 4).padding(.vertical, 1)
                         .background(RoundedRectangle(cornerRadius: 3).stroke(Theme.hairline))
@@ -336,13 +444,14 @@ struct UsageFooter: View {
             .fixedSize()
             .frame(height: Self.rowHeight)
             .padding(.trailing, 6)
-            if let usage, !usage.windows.isEmpty {
-                cells(usage.window(.fiveHour), label: "5h", now: now)
-                cells(usage.window(.weekly), label: "本周", now: now)
+            .help(item.extraHelp ?? item.agent.displayName)
+            if !item.windows.isEmpty {
+                cells(item.window(.fiveHour), label: "5h", now: now)
+                cells(item.window(.weekly), label: "本周", now: now)
             } else {
                 HStack(spacing: 8) {
-                    Text(empty).font(.system(size: 11)).foregroundStyle(Theme.tertiary)
-                    if let setup {
+                    Text(item.empty).font(.system(size: 11)).foregroundStyle(Theme.tertiary)
+                    if let setup = item.setup {
                         Button("接入", action: setup).buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.blue)
                     }
                 }
@@ -354,11 +463,12 @@ struct UsageFooter: View {
     private static let rowHeight: CGFloat = 18
     private static let rowSpacing: CGFloat = 8
 
-    private func today(_ usage: ProviderUsage?) -> some View {
+    private func today(_ totals: TokenTotals?, extraHelp: String? = nil) -> some View {
         Group {
-            if let today = usage?.today, today.total > 0 {
-                Text("今日 \(Format.tokens(today.total))")
-                    .help("输入 \(Format.tokens(today.input)) · 输出 \(Format.tokens(today.output)) · 缓存读 \(Format.tokens(today.cacheRead)) · 缓存写 \(Format.tokens(today.cacheWrite))")
+            if let totals, totals.total > 0 {
+                let detail = "输入 \(Format.tokens(totals.input)) · 输出 \(Format.tokens(totals.output)) · 缓存读 \(Format.tokens(totals.cacheRead)) · 缓存写 \(Format.tokens(totals.cacheWrite))"
+                Text("今日 \(Format.tokens(totals.total))")
+                    .help(extraHelp.map { "\(detail)（\($0)）" } ?? detail)
             } else {
                 Text(" ")
             }

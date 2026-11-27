@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKey = HotKey(keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(controlKey | optionKey), id: 1) { [weak notch] in
             notch?.toggle()
         }
-        if !model.integrations.claudeHooks && !model.integrations.codexHooks {
+        if !model.integrations.claudeHooks && !model.integrations.codexHooks && !model.integrations.agyHooks && !model.integrations.agyStatusLine {
             settings.show()
         }
     }

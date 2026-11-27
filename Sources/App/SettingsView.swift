@@ -20,6 +20,12 @@ struct SettingsView: View {
                 IntegrationRow(title: "Codex：审批",
                                detail: "在 ~/.codex/hooks.json 加同样三个 hook。接入后，在 Codex 里运行一次 /hooks 信任它们，否则 Codex 会静默跳过。Codex 的提问暂时只能在终端里回答。",
                                present: status.codexPresent, connected: status.codexHooks) { model.setCodexHooks($0) }
+                IntegrationRow(title: "Antigravity CLI：会话摘要",
+                               detail: "在 ~/.gemini/config/hooks.json 加 PreInvocation、Stop 两个 hook，用于记录提问和最后回复。只对 Rex 里的会话生效；审批和提问会在刘海提醒并一键跳到 Rex 处理。",
+                               present: status.agyPresent, connected: status.agyHooks) { model.setAgyHooks($0) }
+                IntegrationRow(title: "Antigravity CLI：额度与模型",
+                               detail: "Antigravity CLI 只把 Gemini 和第三方（Claude / GPT）双通道额度、当前模型和上下文占比交给状态栏。Rex Island 会包一层状态栏命令：先记下数据，再原样运行你现在的状态栏。断开时恢复原样。",
+                               present: status.agyPresent, connected: status.agyStatusLine) { model.setAgyStatusLine($0) }
                 if let error = status.lastError {
                     Text(error).font(.callout).foregroundStyle(.red)
                 }

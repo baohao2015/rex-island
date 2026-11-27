@@ -16,8 +16,14 @@ enum RIPaths {
     /// One file per Claude Code session, written by the status line wrapper.
     static var claudeStatusDir: URL { support.appendingPathComponent("claude-status", isDirectory: true) }
 
-    /// The user's own status line, saved when Rex Island wrapped it.
+    /// The user's own Claude status line, saved when Rex Island wrapped it.
     static var savedStatusLine: URL { support.appendingPathComponent("claude-statusline-original.json") }
+
+    /// One file per Antigravity CLI session, written by the status line wrapper.
+    static var agyStatusDir: URL { support.appendingPathComponent("agy-status", isDirectory: true) }
+
+    /// The user's own Antigravity CLI status line, saved when Rex Island wrapped it.
+    static var savedAgyStatusLine: URL { support.appendingPathComponent("agy-statusline-original.json") }
 
     static func ensureSupportDirectory() {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)

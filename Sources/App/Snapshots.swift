@@ -41,9 +41,21 @@ enum Snapshots {
 
         for scene in scenes {
             let model = AppModel(demo: true)
-            model.loadDemo(scene.build, claude: claudeUsage(now: now), codex: codexUsage(now: now),
-                           sessions: ["b:work1": ClaudeSessionStatus(sessionID: "a", block: "b:work1", at: now, model: "Opus 5.5",
-                                                                     contextPercent: 34, costUSD: 1.2, limits: [])])
+            model.loadDemo(
+                scene.build,
+                claude: claudeUsage(now: now),
+                codex: codexUsage(now: now),
+                agy: agyUsage(now: now),
+                sessions: ["b:work1": ClaudeSessionStatus(sessionID: "a", block: "b:work1", at: now, model: "Opus 5.5",
+                                                          contextPercent: 34, costUSD: 1.2, limits: [])],
+                agySessions: [
+                    "b:agy1": AgySessionStatus(sessionID: "agy-1", block: "b:agy1", at: now,
+                                               modelID: "claude-opus-5-5-high", model: "Claude Opus 5.5 (High)",
+                                               contextPercent: 28, costUSD: 0.65, planTier: "Pro",
+                                               conversationTitle: "重构多模型额度面板", agentState: "working",
+                                               aiCredits: nil, pools: []),
+                ]
+            )
             if !scene.connected { model.disconnectForDemo() }
             let state = NotchState(notchSize: notch)
             state.presentation = scene.presentation
@@ -90,12 +102,15 @@ enum Snapshots {
         _ = board.replacePanes([
             pane("b:work1", "Rex 刘海工具第一版", cwd: "/Users/me/rex-island", branch: "main",
                  status(.working, "Writing the notch panel view", ago: 240, now: now)),
+            pane("b:agy1", nil, cwd: "/Users/me/rex-island", branch: "feat/agy",
+                 status(.working, nil, app: "antigravity", ago: 95, now: now)),
             pane("b:work2", "修复登录重定向", cwd: "/Users/me/web", branch: "fix/login", tab: "web",
                  status(.working, nil, app: "codex", ago: 65, now: now)),
             pane("b:done", "清理过期的 feature flag", cwd: "/Users/me/api", branch: "chore/flags",
                  status(.done, nil, ago: 320, now: now)),
             pane("b:idle", nil, cwd: "/Users/me/notes", branch: nil, status(.idle, nil, ago: 3600, now: now)),
         ], inSessions: ["s"], now: now)
+        board.note(prompt: "支持 Antigravity CLI 并区分 Gemini 与非 Gemini 模型额度", block: "b:agy1", session: "s")
         board.note(message: "删掉了 6 个已全量的开关，测试都过了，没有提交。", block: "b:done", session: "s")
     }
 
@@ -162,5 +177,33 @@ enum Snapshots {
             LimitWindow(span: .fiveHour, usedPercent: 1, resetsAt: now.addingTimeInterval(4 * 3600 + 12 * 60)),
             LimitWindow(span: .weekly, usedPercent: 89, resetsAt: now.addingTimeInterval(0.11 * 7 * 86400)),
         ], today: TokenTotals(input: 380_000, output: 24_000, cacheRead: 3_400_000, cacheWrite: 0))
+    }
+
+    private static func agyUsage(now: Date) -> ProviderUsage {
+        let gemini = QuotaPool(
+            id: "gemini",
+            label: "Gemini",
+            windows: [
+                LimitWindow(span: .fiveHour, usedPercent: 14, resetsAt: now.addingTimeInterval(3 * 3600 + 25 * 60)),
+                LimitWindow(span: .weekly, usedPercent: 6, resetsAt: now.addingTimeInterval(5 * 86400 + 11 * 3600)),
+            ],
+            today: TokenTotals(input: 95_000, output: 42_000, cacheRead: 1_100_000, cacheWrite: 0)
+        )
+        let thirdParty = QuotaPool(
+            id: "3p",
+            label: "3P",
+            windows: [
+                LimitWindow(span: .fiveHour, usedPercent: 46, resetsAt: now.addingTimeInterval(2 * 3600 + 8 * 60)),
+                LimitWindow(span: .weekly, usedPercent: 32, resetsAt: now.addingTimeInterval(3 * 86400 + 6 * 3600)),
+            ],
+            today: TokenTotals(input: 64_000, output: 28_000, cacheRead: 520_000, cacheWrite: 0)
+        )
+        return ProviderUsage(
+            provider: .agy,
+            plan: "Pro",
+            windows: gemini.windows,
+            today: (gemini.today ?? TokenTotals()) + (thirdParty.today ?? TokenTotals()),
+            pools: [gemini, thirdParty]
+        )
     }
 }

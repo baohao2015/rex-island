@@ -135,7 +135,14 @@ struct LimitBadge: View {
                 .monospacedDigit()
                 .foregroundStyle(Theme.color(forUsage: warning.window.usedPercent))
         }
-        .help("\(warning.provider.displayName) \(warning.window.span == .fiveHour ? "5 小时" : "本周")额度已用 \(Format.percent(warning.window.usedPercent))")
+        .help("\(warningLabel) \(warning.window.span == .fiveHour ? "5 小时" : "本周")额度已用 \(Format.percent(warning.window.usedPercent))")
+    }
+
+    private var warningLabel: String {
+        if let group = warning.groupLabel {
+            return "\(warning.provider.displayName) · \(group)"
+        }
+        return warning.provider.displayName
     }
 }
 
@@ -192,7 +199,7 @@ struct PeekView: View {
                 HStack(spacing: 10) {
                     AgentBadge(agent: pane.agent, size: 20)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("收工了 · \(PaneText.title(pane))")
+                        Text("收工了 · \(PaneText.title(pane, fallbackTitle: model.agySessions[pane.id]?.conversationTitle))")
                             .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.green).lineLimit(1)
                         Text(PaneText.activity(pane)).font(.system(size: 12)).foregroundStyle(Theme.secondary).lineLimit(1)
                     }
@@ -241,8 +248,8 @@ struct PeekView: View {
 
 /// Words for a pane, shared by rows, banners and cards.
 enum PaneText {
-    static func title(_ pane: Pane) -> String {
-        pane.title ?? Format.oneLine(pane.lastPrompt, limit: 80) ?? pane.project ?? pane.agent.displayName
+    static func title(_ pane: Pane, fallbackTitle: String? = nil) -> String {
+        pane.title ?? RexParse.nonEmpty(fallbackTitle) ?? Format.oneLine(pane.lastPrompt, limit: 80) ?? pane.project ?? pane.agent.displayName
     }
 
     /// "rex-island · main · api"

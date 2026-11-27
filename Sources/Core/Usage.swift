@@ -47,14 +47,38 @@ struct TokenTotals: Equatable {
     var isNegative: Bool { input < 0 || output < 0 || cacheRead < 0 || cacheWrite < 0 }
 }
 
+/// One quota pool for a multi-model provider like Antigravity (e.g. Gemini vs 3P Claude/GPT).
+struct QuotaPool: Equatable, Identifiable {
+    var id: String
+    var label: String
+    var windows: [LimitWindow]
+    var today: TokenTotals?
+
+    var isThirdParty: Bool { id != "gemini" && !id.hasPrefix("gemini-") }
+
+    func window(_ span: LimitWindow.Span) -> LimitWindow? { windows.first { $0.span == span } }
+}
+
 struct ProviderUsage: Equatable {
     var provider: AgentKind
     var plan: String?
     /// Windows past their reset time read as fresh (0%).
     var windows: [LimitWindow]
     var today: TokenTotals
+    /// Separate quota pools when one provider serves multiple model families (e.g. Antigravity Gemini + 3P).
+    var pools: [QuotaPool] = []
+    /// Optional overage credits balance (e.g. Antigravity Google AI credits).
+    var aiCredits: Double? = nil
 
     func window(_ span: LimitWindow.Span) -> LimitWindow? { windows.first { $0.span == span } }
+
+    /// Every limit window across all pools (or top-level `windows` for single-pool providers).
+    var labeledWindows: [(group: String?, window: LimitWindow)] {
+        if !pools.isEmpty {
+            return pools.flatMap { pool in pool.windows.map { (pool.label, $0) } }
+        }
+        return windows.map { (nil, $0) }
+    }
 }
 
 /// What the status line wrapper recorded for one Claude Code session.
@@ -138,6 +162,231 @@ enum ClaudeAccount {
     }
 }
 
+/// What the status line wrapper recorded for one Antigravity CLI session.
+struct AgySessionStatus: Equatable {
+    var sessionID: String
+    var block: String?
+    var at: Date
+    var modelID: String?
+    var model: String?
+    var contextPercent: Double?
+    var costUSD: Double?
+    var planTier: String?
+    var conversationTitle: String?
+    var agentState: String?
+    var aiCredits: Double?
+    var pools: [QuotaPool]
+
+    var modelFamily: ModelFamily { ModelFamily.classify(modelID ?? model) }
+    var displayModel: String? { ModelFamily.shortLabel(model ?? modelID) }
+
+    static func parse(_ data: Data) -> AgySessionStatus? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let id = object["session_id"] as? String,
+              let atSeconds = (object["at"] as? NSNumber)?.doubleValue else { return nil }
+        let at = Date(timeIntervalSince1970: atSeconds)
+        return AgySessionStatus(
+            sessionID: id,
+            block: object["block"] as? String,
+            at: at,
+            modelID: RexParse.nonEmpty(object["model_id"] as? String),
+            model: RexParse.nonEmpty(object["model"] as? String),
+            contextPercent: (object["context_used_percentage"] as? NSNumber)?.doubleValue,
+            costUSD: (object["cost_usd"] as? NSNumber)?.doubleValue,
+            planTier: RexParse.nonEmpty(object["plan_tier"] as? String),
+            conversationTitle: RexParse.nonEmpty(object["conversation_title"] as? String),
+            agentState: RexParse.nonEmpty(object["agent_state"] as? String),
+            aiCredits: parseCredits(object["ai_credits"]),
+            pools: agyPools(object["quota"], at: at)
+        )
+    }
+
+    static func parseCredits(_ raw: Any?) -> Double? {
+        if let number = raw as? NSNumber { return number.doubleValue }
+        if let dict = raw as? [String: Any] {
+            for key in ["remaining", "balance", "available", "count"] {
+                if let number = dict[key] as? NSNumber { return number.doubleValue }
+            }
+        }
+        return nil
+    }
+
+    /// Parses Antigravity's `quota` object (e.g. `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`)
+    /// into sorted `QuotaPool`s so Gemini and non-Gemini (Claude/GPT/3P) limits stay distinct.
+    static func agyPools(_ raw: Any?, at: Date) -> [QuotaPool] {
+        var entries: [(name: String, bucket: [String: Any])] = []
+        if let dict = raw as? [String: Any] {
+            for (k, v) in dict {
+                if let bucket = v as? [String: Any] { entries.append((k, bucket)) }
+            }
+        } else if let list = raw as? [[String: Any]] {
+            for item in list {
+                let name = (item["id"] as? String) ?? (item["name"] as? String) ?? (item["bucket"] as? String) ?? (item["label"] as? String) ?? "quota"
+                entries.append((name, item))
+            }
+        }
+
+        var grouped: [String: (label: String, windows: [LimitWindow.Span: LimitWindow])] = [:]
+        for (name, bucket) in entries {
+            if bucket["disabled"] as? Bool == true { continue }
+            guard let used = usedPercent(from: bucket) else { continue }
+            let resetsAt = resetDate(from: bucket, at: at)
+            let resetSeconds = resetInSeconds(from: bucket)
+            let (poolID, poolLabel, span) = classifyBucket(name, resetInSeconds: resetSeconds)
+            let window = LimitWindow(span: span, usedPercent: used, resetsAt: resetsAt)
+            var existing = grouped[poolID] ?? (label: poolLabel, windows: [:])
+            existing.windows[span] = window
+            grouped[poolID] = existing
+        }
+
+        return grouped.map { id, value in
+            let ordered = [LimitWindow.Span.fiveHour, .weekly].compactMap { value.windows[$0] }
+            return QuotaPool(id: id, label: value.label, windows: ordered)
+        }
+        .sorted { poolSortKey($0.id) < poolSortKey($1.id) }
+    }
+
+    static func usedPercent(from bucket: [String: Any]) -> Double? {
+        for key in ["remaining_fraction", "remainingFraction"] {
+            if let v = (bucket[key] as? NSNumber)?.doubleValue {
+                return min(100, max(0, (1.0 - v) * 100.0))
+            }
+        }
+        for key in ["remaining_percentage", "remainingPercentage", "remaining_pct", "remainingPct"] {
+            if let v = (bucket[key] as? NSNumber)?.doubleValue {
+                return min(100, max(0, 100.0 - v))
+            }
+        }
+        for key in ["used_percentage", "usedPercentage", "used_pct", "usedPct"] {
+            if let v = (bucket[key] as? NSNumber)?.doubleValue {
+                return min(100, max(0, v))
+            }
+        }
+        for key in ["used_fraction", "usedFraction"] {
+            if let v = (bucket[key] as? NSNumber)?.doubleValue {
+                return min(100, max(0, v * 100.0))
+            }
+        }
+        return nil
+    }
+
+    private static func resetInSeconds(from bucket: [String: Any]) -> Double? {
+        for key in ["reset_in_seconds", "resetInSeconds", "resets_in_seconds", "ttl_seconds"] {
+            if let v = (bucket[key] as? NSNumber)?.doubleValue { return v }
+        }
+        return nil
+    }
+
+    private static func resetDate(from bucket: [String: Any], at: Date) -> Date? {
+        for key in ["reset_time", "resetTime", "resets_at", "resetsAt"] {
+            if let text = bucket[key] as? String, let date = RexParse.date(text) { return date }
+            if let epoch = (bucket[key] as? NSNumber)?.doubleValue { return Date(timeIntervalSince1970: epoch) }
+        }
+        if let seconds = resetInSeconds(from: bucket) {
+            return at.addingTimeInterval(max(0, seconds))
+        }
+        return nil
+    }
+
+    static func classifyBucket(_ rawName: String, resetInSeconds: Double?) -> (id: String, label: String, span: LimitWindow.Span) {
+        let low = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-")
+        let span: LimitWindow.Span
+        if low.contains("5h") || low.contains("hour") || low.contains("short") {
+            span = .fiveHour
+        } else if low.contains("week") || low.contains("7d") {
+            span = .weekly
+        } else if let resetInSeconds, resetInSeconds <= 6 * 3600 {
+            span = .fiveHour
+        } else {
+            span = .weekly
+        }
+
+        // Strip trailing window tokens to isolate the model pool prefix.
+        let tokens = low.split(separator: "-").map(String.init).filter {
+            !["5h", "hour", "hours", "short", "weekly", "week", "7d", "limit", "quota"].contains($0)
+        }
+        let base = tokens.joined(separator: "-")
+        switch base {
+        case "", "gemini", "g":
+            return ("gemini", "Gemini", span)
+        case "gemini-pro":
+            return ("gemini-pro", "Gemini Pro", span)
+        case "gemini-flash":
+            return ("gemini-flash", "Gemini Flash", span)
+        case "3p", "third-party", "thirdparty", "partner", "external":
+            return ("3p", "3P", span)
+        case "claude", "anthropic":
+            return ("claude", "Claude", span)
+        case "gpt", "openai":
+            return ("gpt", "GPT", span)
+        default:
+            if base.hasPrefix("gemini-") {
+                let suffix = base.dropFirst("gemini-".count).split(separator: "-").map { $0.capitalized }.joined(separator: " ")
+                return (base, "Gemini \(suffix)", span)
+            }
+            if base.contains("3p") || base.contains("third-party") || base.contains("partner") {
+                return ("3p", "3P", span)
+            }
+            let pretty = base.split(separator: "-").map { $0.capitalized }.joined(separator: " ")
+            return (base, pretty.isEmpty ? "Quota" : pretty, span)
+        }
+    }
+
+    static func poolSortKey(_ id: String) -> (Int, String) {
+        if id == "gemini" { return (0, id) }
+        if id.hasPrefix("gemini-") { return (1, id) }
+        if id == "3p" { return (2, id) }
+        if id == "claude" { return (3, id) }
+        if id == "gpt" { return (4, id) }
+        return (5, id)
+    }
+
+    /// Reads every session file, deleting ones older than two days.
+    static func loadAll(in directory: URL, now: Date = Date()) -> [AgySessionStatus] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
+        return files.compactMap { url in
+            guard url.pathExtension == "json" else { return nil }
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? now
+            if now.timeIntervalSince(modified) > 2 * 86400 {
+                try? fm.removeItem(at: url)
+                return nil
+            }
+            return (try? Data(contentsOf: url)).flatMap(parse)
+        }
+    }
+
+    /// Merges quota pools across sessions: newest report for each (pool, span) wins.
+    static func currentPools(_ sessions: [AgySessionStatus], now: Date = Date()) -> [QuotaPool] {
+        var labels: [String: String] = [:]
+        var newest: [String: [LimitWindow.Span: (at: Date, window: LimitWindow)]] = [:]
+        for session in sessions {
+            for pool in session.pools {
+                labels[pool.id] = pool.label
+                var spans = newest[pool.id] ?? [:]
+                for window in pool.windows where spans[window.span].map({ $0.at < session.at }) ?? true {
+                    spans[window.span] = (session.at, window)
+                }
+                newest[pool.id] = spans
+            }
+        }
+        return newest.keys.sorted { poolSortKey($0) < poolSortKey($1) }.compactMap { id in
+            let spans = newest[id] ?? [:]
+            let windows = [LimitWindow.Span.fiveHour, .weekly].compactMap { spans[$0]?.window.current(now: now) }
+            guard !windows.isEmpty else { return nil }
+            return QuotaPool(id: id, label: labels[id] ?? id, windows: windows)
+        }
+    }
+
+    static func currentPlan(_ sessions: [AgySessionStatus]) -> String? {
+        sessions.filter { $0.planTier != nil }.max { $0.at < $1.at }?.planTier
+    }
+
+    static func currentCredits(_ sessions: [AgySessionStatus]) -> Double? {
+        sessions.filter { $0.aiCredits != nil }.max { $0.at < $1.at }?.aiCredits
+    }
+}
+
 /// Today's token use from local transcripts, plus Codex's latest plan limits. Reads files incrementally:
 /// transcripts only grow, so each scan reads just the bytes appended since the last one.
 /// Not thread-safe: the app confines it to one serial queue, hence `@unchecked Sendable`.
@@ -150,18 +399,25 @@ final class UsageScanner: @unchecked Sendable {
 
     private(set) var claudeToday = TokenTotals()
     private(set) var codexToday = TokenTotals()
+    private(set) var agyToday = TokenTotals()
+    private(set) var agyGeminiToday = TokenTotals()
+    private(set) var agyThirdPartyToday = TokenTotals()
+    private(set) var agyByFamily: [ModelFamily: TokenTotals] = [:]
     private(set) var codexLimits: [LimitWindow] = []
     private(set) var codexPlan: String?
     private var codexLimitsAt = Date.distantPast
     private var files: [String: FileState] = [:]
     private var claudeSeen = Set<String>()
+    private var agySeen = Set<String>()
     private var day: Date?
     private let claudeRoot: URL
     private let codexRoot: URL
+    private let agyRoot: URL?
 
-    init(claudeRoot: URL, codexRoot: URL) {
+    init(claudeRoot: URL, codexRoot: URL, agyRoot: URL? = nil) {
         self.claudeRoot = claudeRoot
         self.codexRoot = codexRoot
+        self.agyRoot = agyRoot
     }
 
     func scan(now: Date = Date(), calendar: Calendar = .current) {
@@ -170,8 +426,13 @@ final class UsageScanner: @unchecked Sendable {
             day = today
             files = [:]
             claudeSeen = []
+            agySeen = []
             claudeToday = TokenTotals()
             codexToday = TokenTotals()
+            agyToday = TokenTotals()
+            agyGeminiToday = TokenTotals()
+            agyThirdPartyToday = TokenTotals()
+            agyByFamily = [:]
         }
         for url in Self.jsonl(under: claudeRoot, modifiedSince: today) {
             read(url) { line, _ in self.claudeLine(line, since: today) }
@@ -179,7 +440,88 @@ final class UsageScanner: @unchecked Sendable {
         for url in Self.jsonl(under: codexRoot, modifiedSince: today) {
             read(url) { line, state in self.codexLine(line, since: today, state: &state) }
         }
+        if let agyRoot {
+            for url in Self.agyTranscripts(under: agyRoot, modifiedSince: today) {
+                let path = url.path
+                read(url) { line, _ in self.agyLine(line, path: path, since: today) }
+            }
+        }
         codexLimits = codexLimits.map { $0.current(now: now) }
+    }
+
+    // MARK: Antigravity: `PLANNER_RESPONSE` lines carry `model` and token counts.
+
+    private func agyLine(_ line: Substring, path: String, since day: Date) {
+        guard line.contains("\"PLANNER_RESPONSE\""),
+              let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+              object["type"] as? String == "PLANNER_RESPONSE",
+              let date = RexParse.date(object["created_at"] as? String), date >= day else { return }
+        func int(_ name: String) -> Int { (object[name] as? NSNumber)?.intValue ?? 0 }
+        let input = int("input_tokens")
+        let output = int("output_tokens")
+        let cacheRead = int("cache_read_tokens")
+        let cacheWrite = max(int("cache_write_tokens"), int("cache_creation_input_tokens"))
+        let totals = TokenTotals(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)
+        guard totals.total > 0 else { return }
+        let stepKey: String
+        if let step = (object["step_index"] as? NSNumber)?.intValue {
+            stepKey = "\(path)|\(step)"
+        } else {
+            stepKey = "\(path)|\(object["created_at"] as? String ?? "")|\(input)|\(output)"
+        }
+        guard agySeen.insert(stepKey).inserted else { return }
+        let family = ModelFamily.classify(object["model"] as? String)
+        agyToday = agyToday + totals
+        if family.isGemini {
+            agyGeminiToday = agyGeminiToday + totals
+        } else {
+            agyThirdPartyToday = agyThirdPartyToday + totals
+        }
+        agyByFamily[family] = (agyByFamily[family] ?? TokenTotals()) + totals
+    }
+
+    /// Reads the tail of an Antigravity `transcript.jsonl` to find the latest assistant reply text.
+    static func lastAgyAssistantMessage(at path: String, maxTailBytes: UInt64 = 128 * 1024) -> String? {
+        let url = URL(fileURLWithPath: path)
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        let size = (try? file.seekToEnd()) ?? 0
+        guard size > 0 else { return nil }
+        let start = size > maxTailBytes ? size - maxTailBytes : 0
+        try? file.seek(toOffset: start)
+        guard let data = try? file.readToEnd() else { return nil }
+        var text = String(decoding: data, as: UTF8.self)
+        if start > 0, let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            guard line.contains("\"PLANNER_RESPONSE\""),
+                  let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  object["type"] as? String == "PLANNER_RESPONSE",
+                  let content = RexParse.nonEmpty(object["content"] as? String) else { continue }
+            return content
+        }
+        return nil
+    }
+
+    /// Antigravity stores transcripts at `<brain>/<conversationId>/.system_generated/logs/transcript.jsonl`.
+    /// `.system_generated` is a hidden directory, so we probe it directly instead of walking with `.skipsHiddenFiles`,
+    /// which also avoids double-counting `transcript_full.jsonl`.
+    static func agyTranscripts(under root: URL, modifiedSince date: Date) -> [URL] {
+        let fm = FileManager.default
+        guard let conversations = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        var result: [URL] = []
+        for dir in conversations {
+            let file = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            guard let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate, modified >= date else { continue }
+            result.append(file)
+        }
+        return result
     }
 
     // MARK: Claude: assistant lines carry `message.usage`; one API response can span several lines.

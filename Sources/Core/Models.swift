@@ -1,28 +1,81 @@
 import Foundation
 
 enum AgentKind: String, CaseIterable {
-    case claude, codex, other
+    case claude, codex, agy, other
 
-    /// From the `app` a program reports to Rex, e.g. `claude-code` or `codex`.
+    /// From the `app` a program reports to Rex, e.g. `claude-code`, `codex`, or `antigravity`.
     init(app: String?) {
         switch app?.lowercased() {
         case "claude-code", "claude", "claude code": self = .claude
         case "codex": self = .codex
+        case "antigravity", "antigravity-cli", "antigravity cli", "agy": self = .agy
         default: self = .other
         }
     }
 
     /// From the agent name the hook passes to `rexisland-bridge hook <agent>`.
     init(bridgeName: String) {
-        self = AgentKind(rawValue: bridgeName) ?? .other
+        switch bridgeName.lowercased() {
+        case "claude", "claude-code": self = .claude
+        case "codex": self = .codex
+        case "agy", "antigravity", "antigravity-cli": self = .agy
+        default: self = .other
+        }
     }
 
     var displayName: String {
         switch self {
         case .claude: "Claude Code"
         case .codex: "Codex"
+        case .agy: "Antigravity"
         case .other: "Agent"
         }
+    }
+
+    var shortName: String {
+        switch self {
+        case .claude: "Claude"
+        case .codex: "Codex"
+        case .agy: "Agy"
+        case .other: "Agent"
+        }
+    }
+}
+
+/// Model vendor family, used to distinguish Gemini vs third-party (Claude, GPT, etc.) models inside Antigravity CLI.
+enum ModelFamily: String, Equatable, Hashable {
+    case gemini, claude, gpt, other
+
+    var isGemini: Bool { self == .gemini }
+
+    /// Quota pool key this model charges against in Antigravity (`gemini` vs `3p`).
+    var agyPoolID: String { isGemini ? "gemini" : "3p" }
+
+    static func classify(_ model: String?) -> ModelFamily {
+        guard let raw = model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return .gemini
+        }
+        if raw.contains("claude") || raw.contains("anthropic") || raw.contains("opus") || raw.contains("sonnet") || raw.contains("haiku") {
+            return .claude
+        }
+        if raw.contains("gpt") || raw.contains("openai") || raw.hasPrefix("o1") || raw.hasPrefix("o3") || raw.hasPrefix("o4") || raw.contains("codex") {
+            return .gpt
+        }
+        if raw.contains("gemini") || raw.contains("orchestrator") || raw.contains("nano-banana") || raw.contains("nano banana") {
+            return .gemini
+        }
+        return .other
+    }
+
+    /// Concise model name for a compact badge in a pane row, e.g. "Claude Opus 5.5 (High)" → "Claude Opus 5.5".
+    static func shortLabel(_ model: String?) -> String? {
+        guard var text = RexParse.nonEmpty(model) else { return nil }
+        // Strip trailing thinking/effort suffix like "(High)", "(Medium)", "(Low)", "(XHigh)", "(Extra)", "(thinking)"
+        // while keeping Orchestrator's planner tag like "Orchestrator (Neon)".
+        if let range = text.range(of: #"\s*\((low|medium|high|xhigh|extra|max|thinking)\)$"#, options: [.regularExpression, .caseInsensitive]) {
+            text.removeSubrange(range)
+        }
+        return RexParse.nonEmpty(text)
     }
 }
 

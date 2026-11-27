@@ -9,6 +9,9 @@ enum Theme {
     static let codex = Color(red: 0.49, green: 0.53, blue: 1.0)
     static let codexTop = Color(red: 0.66, green: 0.58, blue: 1.0)
     static let codexBottom = Color(red: 0.25, green: 0.32, blue: 1.0)
+    static let agy = Color(red: 0.26, green: 0.78, blue: 0.96)
+    static let agyTop = Color(red: 0.30, green: 0.88, blue: 0.95)
+    static let agyBottom = Color(red: 0.24, green: 0.52, blue: 1.0)
 
     static let primary = Color.white.opacity(0.94)
     static let secondary = Color.white.opacity(0.60)
@@ -22,6 +25,16 @@ enum Theme {
         switch agent {
         case .claude: claude
         case .codex: codex
+        case .agy: agy
+        case .other: secondary
+        }
+    }
+
+    static func color(for family: ModelFamily) -> Color {
+        switch family {
+        case .gemini: agy
+        case .claude: claude
+        case .gpt: codex
         case .other: secondary
         }
     }
@@ -54,7 +67,7 @@ enum Theme {
 }
 
 /// A small agent mark, drawn here rather than shipping the vendors' artwork: Claude's orange
-/// starburst, and Codex's blue-violet cloud with a `>_` prompt.
+/// starburst, Codex's blue-violet cloud with a `>_` prompt, and Antigravity's cyan-blue 4-point star.
 struct AgentBadge: View {
     let agent: AgentKind
     var size: CGFloat = 18
@@ -66,6 +79,8 @@ struct AgentBadge: View {
                 Canvas { gc, canvas in AgentMarks.claude(in: &gc, size: canvas) }
             case .codex:
                 Canvas { gc, canvas in AgentMarks.codex(in: &gc, size: canvas) }
+            case .agy:
+                Canvas { gc, canvas in AgentMarks.agy(in: &gc, size: canvas) }
             case .other:
                 Image(systemName: "terminal").font(.system(size: size * 0.6, weight: .semibold)).foregroundStyle(Theme.secondary)
             }
@@ -112,6 +127,27 @@ enum AgentMarks {
         prompt.addLine(to: CGPoint(x: center.x + side * 0.22, y: center.y + side * 0.15))
         gc.stroke(prompt, with: .color(.white.opacity(0.95)),
                   style: StrokeStyle(lineWidth: max(1.3, side * 0.085), lineCap: .round, lineJoin: .round))
+    }
+
+    /// A crisp four-point star with an ascending cyan-to-blue gradient for Antigravity CLI.
+    static func agy(in gc: inout GraphicsContext, size: CGSize) {
+        let side = min(size.width, size.height)
+        let cx = size.width / 2, cy = size.height / 2
+        let r = side * 0.48
+        let c = side * 0.11
+        var star = Path()
+        star.move(to: CGPoint(x: cx, y: cy - r))
+        star.addQuadCurve(to: CGPoint(x: cx + r, y: cy), control: CGPoint(x: cx + c, y: cy - c))
+        star.addQuadCurve(to: CGPoint(x: cx, y: cy + r), control: CGPoint(x: cx + c, y: cy + c))
+        star.addQuadCurve(to: CGPoint(x: cx - r, y: cy), control: CGPoint(x: cx - c, y: cy + c))
+        star.addQuadCurve(to: CGPoint(x: cx, y: cy - r), control: CGPoint(x: cx - c, y: cy - c))
+        star.closeSubpath()
+        gc.fill(star, with: .linearGradient(Gradient(colors: [Theme.agyTop, Theme.agyBottom]),
+                                            startPoint: CGPoint(x: cx - r * 0.6, y: cy - r),
+                                            endPoint: CGPoint(x: cx + r * 0.6, y: cy + r)))
+        let dot = side * 0.14
+        gc.fill(Path(ellipseIn: CGRect(x: cx - dot / 2, y: cy - dot / 2, width: dot, height: dot)),
+                with: .color(.white.opacity(0.92)))
     }
 }
 

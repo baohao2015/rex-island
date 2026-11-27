@@ -23,8 +23,84 @@ enum Installer {
         "\"\(bridge)\" hook \(agent.rawValue)"
     }
 
-    static func statusLineCommand(bridge: String) -> String {
-        "\"\(bridge)\" statusline"
+    static func statusLineCommand(bridge: String, agent: AgentKind = .claude) -> String {
+        agent == .agy ? "\"\(bridge)\" statusline agy" : "\"\(bridge)\" statusline"
+    }
+
+    // MARK: Antigravity CLI hooks (`~/.gemini/config/hooks.json`: `{hookName: {Event: [{"type","command","timeout"}]}}`)
+
+    static let agyHookName = "rex-island"
+    static let agyEvents = ["PreInvocation", "Stop"]
+
+    static func addingAgyHooks(to config: [String: Any], bridge: String) -> [String: Any] {
+        let command = hookCommand(bridge: bridge, agent: .agy)
+        var config = removingAgyHooks(from: config) { $0 != command }
+        var hookDef = config[agyHookName] as? [String: Any] ?? [:]
+        if hookDef["enabled"] as? Bool == false { hookDef["enabled"] = true }
+        for event in agyEvents {
+            var handlers = hookDef[event] as? [[String: Any]] ?? []
+            let present = handlers.contains { $0["command"] as? String == command }
+            if !present {
+                handlers.append(["type": "command", "command": command, "timeout": 5])
+            }
+            hookDef[event] = handlers
+        }
+        config[agyHookName] = hookDef
+        return config
+    }
+
+    /// Removes Rex Island's entries from Antigravity's `hooks.json`, keeping other named hooks intact.
+    static func removingAgyHooks(from config: [String: Any], matching: (String) -> Bool = { _ in true }) -> [String: Any] {
+        var config = config
+        for (name, value) in config {
+            guard var hookDef = value as? [String: Any] else { continue }
+            var modified = false
+            for (event, eventValue) in hookDef {
+                guard let handlers = eventValue as? [[String: Any]] else { continue }
+                var kept: [[String: Any]] = []
+                var eventModified = false
+                for item in handlers {
+                    if let command = item["command"] as? String, command.contains(marker) {
+                        if matching(command) {
+                            eventModified = true
+                            continue
+                        }
+                    } else if let nested = item["hooks"] as? [[String: Any]] {
+                        let remaining = nested.filter { entry in
+                            guard let command = entry["command"] as? String, command.contains(marker) else { return true }
+                            return !matching(command)
+                        }
+                        if remaining.count != nested.count {
+                            eventModified = true
+                            if remaining.isEmpty { continue }
+                            var updated = item
+                            updated["hooks"] = remaining
+                            kept.append(updated)
+                            continue
+                        }
+                    }
+                    kept.append(item)
+                }
+                if eventModified {
+                    modified = true
+                    hookDef[event] = kept.isEmpty ? nil : kept
+                }
+            }
+            if modified {
+                let remainingEvents = hookDef.keys.filter { $0 != "enabled" }
+                config[name] = remainingEvents.isEmpty ? nil : hookDef
+            }
+        }
+        return config
+    }
+
+    static func hasAgyHooks(_ config: [String: Any], bridge: String) -> Bool {
+        let command = hookCommand(bridge: bridge, agent: .agy)
+        guard let hookDef = config[agyHookName] as? [String: Any],
+              (hookDef["enabled"] as? Bool ?? true) else { return false }
+        return agyEvents.allSatisfy { event in
+            (hookDef[event] as? [[String: Any]] ?? []).contains { $0["command"] as? String == command }
+        }
     }
 
     // MARK: Hooks (`{"hooks": {Event: [{"matcher"?, "hooks": [{"type","command","timeout"}]}]}}`)
@@ -85,26 +161,32 @@ enum Installer {
         }
     }
 
-    // MARK: Claude Code status line
+    // MARK: Status line (Claude Code & Antigravity CLI)
 
     static func isOurs(_ statusLine: Any?) -> Bool {
-        ((statusLine as? [String: Any])?["command"] as? String)?.contains(marker) ?? false
+        guard let dict = statusLine as? [String: Any],
+              let command = dict["command"] as? String,
+              command.contains(marker) else { return false }
+        return (dict["enabled"] as? Bool) ?? true
     }
 
     /// Points the status line at the bridge, which records plan limits and then runs the user's own
     /// status line with the same input. Returns the status line to save, or nil when already wrapped.
-    static func wrappingStatusLine(_ settings: [String: Any], bridge: String) -> (settings: [String: Any], original: [String: Any]?, changed: Bool) {
+    static func wrappingStatusLine(_ settings: [String: Any], bridge: String, agent: AgentKind = .claude) -> (settings: [String: Any], original: [String: Any]?, changed: Bool) {
         let current = settings["statusLine"] as? [String: Any]
-        if isOurs(current) {
+        let command = statusLineCommand(bridge: bridge, agent: agent)
+        if let current, (current["command"] as? String)?.contains(marker) == true {
             var settings = settings
-            var line = current ?? [:]
-            line["command"] = statusLineCommand(bridge: bridge)
+            var line = current
+            line["command"] = command
+            if agent == .agy { line["enabled"] = true }
             settings["statusLine"] = line
             return (settings, nil, false)
         }
         var line = current ?? [:]
         line["type"] = "command"
-        line["command"] = statusLineCommand(bridge: bridge)
+        line["command"] = command
+        if agent == .agy { line["enabled"] = true }
         var settings = settings
         settings["statusLine"] = line
         return (settings, current ?? [:], true)
@@ -112,7 +194,8 @@ enum Installer {
 
     /// Puts the user's status line back. Leaves it alone if they changed it since.
     static func restoringStatusLine(_ settings: [String: Any], original: [String: Any]?) -> [String: Any] {
-        guard isOurs(settings["statusLine"]) else { return settings }
+        guard let current = settings["statusLine"] as? [String: Any],
+              (current["command"] as? String)?.contains(marker) == true else { return settings }
         var settings = settings
         if let original, !original.isEmpty {
             settings["statusLine"] = original

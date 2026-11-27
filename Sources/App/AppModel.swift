@@ -16,8 +16,11 @@ final class AppModel: ObservableObject {
         var claudeHooks = false
         var claudeStatusLine = false
         var codexHooks = false
+        var agyHooks = false
+        var agyStatusLine = false
         var claudePresent = false
         var codexPresent = false
+        var agyPresent = false
         var lastError: String?
     }
 
@@ -30,8 +33,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var board = Board()
     @Published private(set) var claudeUsage: ProviderUsage?
     @Published private(set) var codexUsage: ProviderUsage?
+    @Published private(set) var agyUsage: ProviderUsage?
     /// Context and cost per pane, from the Claude Code status line.
     @Published private(set) var claudeSessions: [String: ClaudeSessionStatus] = [:]
+    /// Active model, context, and conversation title per pane, from the Antigravity CLI status line.
+    @Published private(set) var agySessions: [String: AgySessionStatus] = [:]
     @Published private(set) var rexHealth = RexHealth.connecting
     @Published private(set) var integrations = IntegrationStatus()
     /// The last jump to a pane failed because Rex's Remote Control is off.
@@ -39,13 +45,14 @@ final class AppModel: ObservableObject {
 
     struct LimitWarning: Equatable {
         var provider: AgentKind
+        var groupLabel: String? = nil
         var window: LimitWindow
     }
 
     /// The fullest plan window at 80% or more, shown as a ring beside the notch.
     var limitWarning: LimitWarning? {
-        [claudeUsage, codexUsage].compactMap { $0 }
-            .flatMap { usage in usage.windows.map { LimitWarning(provider: usage.provider, window: $0) } }
+        [claudeUsage, codexUsage, agyUsage].compactMap { $0 }
+            .flatMap { usage in usage.labeledWindows.map { LimitWarning(provider: usage.provider, groupLabel: $0.group, window: $0.window) } }
             .filter { $0.window.usedPercent >= 80 }
             .max { $0.window.usedPercent < $1.window.usedPercent }
     }
@@ -76,7 +83,8 @@ final class AppModel: ObservableObject {
     init(demo: Bool = false) {
         self.demo = demo
         scanner = UsageScanner(claudeRoot: home.appendingPathComponent(".claude/projects"),
-                               codexRoot: home.appendingPathComponent(".codex/sessions"))
+                               codexRoot: home.appendingPathComponent(".codex/sessions"),
+                               agyRoot: home.appendingPathComponent(".gemini/antigravity-cli/brain"))
     }
 
     // MARK: Lifecycle
@@ -238,8 +246,28 @@ final class AppModel: ObservableObject {
             alert(.attention("d:" + decision.id), block: block)
         case "UserPromptSubmit":
             board.note(prompt: payload["prompt"] as? String, block: block, session: session)
+        case "PreInvocation":
+            board.note(prompt: payload["lastUserInput"] as? String, block: block, session: session)
         case "Stop":
-            board.note(message: payload["last_assistant_message"] as? String, block: block, session: session)
+            if let message = payload["last_assistant_message"] as? String {
+                board.note(message: message, block: block, session: session)
+            } else if agent == .agy {
+                if let prompt = payload["lastUserInput"] as? String, board.panes[block]?.lastPrompt == nil {
+                    board.note(prompt: prompt, block: block, session: session)
+                }
+                let fallbackError = RexParse.nonEmpty(payload["error"] as? String)
+                if let transcriptPath = RexParse.nonEmpty(payload["transcriptPath"] as? String) {
+                    usageQueue.async {
+                        let reply = UsageScanner.lastAgyAssistantMessage(at: transcriptPath) ?? fallbackError
+                        guard let reply else { return }
+                        DispatchQueue.main.async {
+                            self.board.note(message: reply, block: block, session: session)
+                        }
+                    }
+                } else if let fallbackError {
+                    board.note(message: fallbackError, block: block, session: session)
+                }
+            }
         default:
             connection?.cancel()
         }
@@ -355,12 +383,23 @@ final class AppModel: ObservableObject {
             var lines = board.agentPanes.map { pane -> String in
                 let note = [pane.lastPrompt.map { "prompt: \(Format.oneLine($0, limit: 60) ?? "")" },
                             pane.lastMessage.map { "reply: \(Format.oneLine($0, limit: 60) ?? "")" }].compactMap { $0 }
-                return "\(pane.state.rawValue)\t\(pane.agent.displayName)\t\(PaneText.title(pane))\t\(PaneText.place(pane))"
+                let modelName = pane.agent == .agy ? agySessions[pane.id]?.displayModel : claudeSessions[pane.id]?.model
+                let title = PaneText.title(pane, fallbackTitle: agySessions[pane.id]?.conversationTitle)
+                let agentLabel = modelName.map { "\(pane.agent.displayName) [\($0)]" } ?? pane.agent.displayName
+                return "\(pane.state.rawValue)\t\(agentLabel)\t\(title)\t\(PaneText.place(pane))"
                     + (note.isEmpty ? "" : "\t" + note.joined(separator: " | "))
             }
-            for usage in [claudeUsage, codexUsage].compactMap({ $0 }) {
-                let windows = usage.windows.map { "\($0.span.rawValue) \(Format.percent($0.usedPercent))" }.joined(separator: ", ")
-                lines.append("usage\t\(usage.provider.displayName)\t\(windows.isEmpty ? "-" : windows)\ttoday \(Format.tokens(usage.today.total))")
+            for usage in [claudeUsage, codexUsage, agyUsage].compactMap({ $0 }) {
+                if !usage.pools.isEmpty {
+                    for pool in usage.pools {
+                        let windows = pool.windows.map { "\($0.span.rawValue) \(Format.percent($0.usedPercent))" }.joined(separator: ", ")
+                        let today = pool.today.map { "today \(Format.tokens($0.total))" } ?? "today -"
+                        lines.append("usage\t\(usage.provider.displayName) · \(pool.label)\t\(windows.isEmpty ? "-" : windows)\t\(today)")
+                    }
+                } else {
+                    let windows = usage.windows.map { "\($0.span.rawValue) \(Format.percent($0.usedPercent))" }.joined(separator: ", ")
+                    lines.append("usage\t\(usage.provider.displayName)\t\(windows.isEmpty ? "-" : windows)\ttoday \(Format.tokens(usage.today.total))")
+                }
             }
             lines.append("rex\t\(rexHealth)")
             reply(["ok": true, "text": lines.joined(separator: "\n")])
@@ -402,6 +441,7 @@ final class AppModel: ObservableObject {
         guard !demo else { return }
         let scanner = scanner
         let statusDir = RIPaths.claudeStatusDir
+        let agyStatusDir = RIPaths.agyStatusDir
         let claudeConfig = home.appendingPathComponent(".claude.json")
         usageQueue.async {
             if scanTranscripts { scanner.scan() }
@@ -409,8 +449,33 @@ final class AppModel: ObservableObject {
             let plan: String?? = scanTranscripts ? .some((try? Data(contentsOf: claudeConfig)).flatMap(ClaudeAccount.plan(fromConfig:))) : .none
             let sessions = ClaudeSessionStatus.loadAll(in: statusDir)
             let limits = ClaudeSessionStatus.currentLimits(sessions)
+            let agySessions = AgySessionStatus.loadAll(in: agyStatusDir)
+            let rawAgyPools = AgySessionStatus.currentPools(agySessions)
+            let agyPlan = AgySessionStatus.currentPlan(agySessions)
+            let agyCredits = AgySessionStatus.currentCredits(agySessions)
             let claudeToday = scanner.claudeToday, codexToday = scanner.codexToday
+            let agyToday = scanner.agyToday, agyGeminiToday = scanner.agyGeminiToday, agyThirdPartyToday = scanner.agyThirdPartyToday
+            let agyByFamily = scanner.agyByFamily
             let codexLimits = scanner.codexLimits, codexPlan = scanner.codexPlan
+
+            // Attach today's token counts to each Antigravity quota pool so Gemini and non-Gemini (3P) stay separate.
+            var agyPools = rawAgyPools.map { pool -> QuotaPool in
+                var pool = pool
+                if pool.id == "gemini" || pool.id.hasPrefix("gemini-") {
+                    pool.today = agyGeminiToday
+                } else if pool.id == "claude" {
+                    pool.today = agyByFamily[.claude] ?? TokenTotals()
+                } else if pool.id == "gpt" {
+                    pool.today = agyByFamily[.gpt] ?? TokenTotals()
+                } else {
+                    pool.today = agyThirdPartyToday
+                }
+                return pool
+            }
+            if !agyPools.isEmpty, agyThirdPartyToday.total > 0, !agyPools.contains(where: \.isThirdParty) {
+                agyPools.append(QuotaPool(id: "3p", label: "3P", windows: [], today: agyThirdPartyToday))
+            }
+
             DispatchQueue.main.async {
                 var byBlock: [String: ClaudeSessionStatus] = [:]
                 for session in sessions {
@@ -418,11 +483,22 @@ final class AppModel: ObservableObject {
                     if byBlock[block].map({ $0.at < session.at }) ?? true { byBlock[block] = session }
                 }
                 if self.claudeSessions != byBlock { self.claudeSessions = byBlock }
+
+                var byAgyBlock: [String: AgySessionStatus] = [:]
+                for session in agySessions {
+                    guard let block = session.block else { continue }
+                    if byAgyBlock[block].map({ $0.at < session.at }) ?? true { byAgyBlock[block] = session }
+                }
+                if self.agySessions != byAgyBlock { self.agySessions = byAgyBlock }
+
                 if case .some(let plan) = plan { self.claudePlan = plan }
                 let claude = ProviderUsage(provider: .claude, plan: self.claudePlan, windows: limits, today: claudeToday)
                 let codex = ProviderUsage(provider: .codex, plan: codexPlan, windows: codexLimits, today: codexToday)
+                let agy = ProviderUsage(provider: .agy, plan: agyPlan, windows: agyPools.first?.windows ?? [], today: agyToday,
+                                        pools: agyPools, aiCredits: agyCredits)
                 if self.claudeUsage != claude { self.claudeUsage = claude }
                 if self.codexUsage != codex { self.codexUsage = codex }
+                if self.agyUsage != agy { self.agyUsage = agy }
             }
         }
     }
@@ -432,6 +508,8 @@ final class AppModel: ObservableObject {
     private var bridgePath: String { RIPaths.installedBridge.path }
     private var claudeSettings: ConfigFile { ConfigFile(url: home.appendingPathComponent(".claude/settings.json")) }
     private var codexHooks: ConfigFile { ConfigFile(url: home.appendingPathComponent(".codex/hooks.json")) }
+    private var agySettings: ConfigFile { ConfigFile(url: home.appendingPathComponent(".gemini/antigravity-cli/settings.json")) }
+    private var agyHooksFile: ConfigFile { ConfigFile(url: home.appendingPathComponent(".gemini/config/hooks.json")) }
 
     /// Hooks call a stable copy of the bridge; refresh it from the app bundle when it differs.
     private func installBridgeCopy() {
@@ -457,12 +535,19 @@ final class AppModel: ObservableObject {
         var status = IntegrationStatus(lastError: integrations.lastError)
         status.claudePresent = FileManager.default.fileExists(atPath: home.appendingPathComponent(".claude").path)
         status.codexPresent = FileManager.default.fileExists(atPath: home.appendingPathComponent(".codex").path)
+        status.agyPresent = FileManager.default.fileExists(atPath: home.appendingPathComponent(".gemini/antigravity-cli").path)
         if let settings = try? claudeSettings.read() {
             status.claudeHooks = Installer.hasHooks(settings, agent: .claude, bridge: bridgePath)
             status.claudeStatusLine = Installer.isOurs(settings["statusLine"])
         }
         if let hooks = try? codexHooks.read() {
             status.codexHooks = Installer.hasHooks(hooks, agent: .codex, bridge: bridgePath)
+        }
+        if let hooks = try? agyHooksFile.read() {
+            status.agyHooks = Installer.hasAgyHooks(hooks, bridge: bridgePath)
+        }
+        if let settings = try? agySettings.read() {
+            status.agyStatusLine = Installer.isOurs(settings["statusLine"])
         }
         integrations = status
     }
@@ -482,7 +567,7 @@ final class AppModel: ObservableObject {
     func setClaudeStatusLine(_ on: Bool) {
         edit(claudeSettings) { config in
             if on {
-                let wrapped = Installer.wrappingStatusLine(config, bridge: self.bridgePath)
+                let wrapped = Installer.wrappingStatusLine(config, bridge: self.bridgePath, agent: .claude)
                 if let original = wrapped.original {
                     let saved = try JSONSerialization.data(withJSONObject: ["original": original])
                     RIPaths.ensureSupportDirectory()
@@ -491,6 +576,29 @@ final class AppModel: ObservableObject {
                 return wrapped.settings
             }
             let saved = (try? Data(contentsOf: RIPaths.savedStatusLine))
+                .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }?["original"] as? [String: Any]
+            return Installer.restoringStatusLine(config, original: saved)
+        }
+    }
+
+    func setAgyHooks(_ on: Bool) {
+        edit(agyHooksFile) { config in
+            on ? Installer.addingAgyHooks(to: config, bridge: self.bridgePath) : Installer.removingAgyHooks(from: config)
+        }
+    }
+
+    func setAgyStatusLine(_ on: Bool) {
+        edit(agySettings) { config in
+            if on {
+                let wrapped = Installer.wrappingStatusLine(config, bridge: self.bridgePath, agent: .agy)
+                if let original = wrapped.original {
+                    let saved = try JSONSerialization.data(withJSONObject: ["original": original])
+                    RIPaths.ensureSupportDirectory()
+                    try saved.write(to: RIPaths.savedAgyStatusLine, options: .atomic)
+                }
+                return wrapped.settings
+            }
+            let saved = (try? Data(contentsOf: RIPaths.savedAgyStatusLine))
                 .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }?["original"] as? [String: Any]
             return Installer.restoringStatusLine(config, original: saved)
         }
@@ -510,20 +618,27 @@ final class AppModel: ObservableObject {
 
     // MARK: Demo data (screenshots)
 
-    func loadDemo(_ build: (inout Board) -> Void, claude: ProviderUsage?, codex: ProviderUsage?, sessions: [String: ClaudeSessionStatus] = [:]) {
+    func loadDemo(_ build: (inout Board) -> Void, claude: ProviderUsage?, codex: ProviderUsage?,
+                  agy: ProviderUsage? = nil, sessions: [String: ClaudeSessionStatus] = [:],
+                  agySessions: [String: AgySessionStatus] = [:]) {
         var board = Board()
         build(&board)
         self.board = board
         claudeUsage = claude
         codexUsage = codex
+        agyUsage = agy
         claudeSessions = sessions
+        self.agySessions = agySessions
         rexHealth = .connected(version: "rex 0.1.0-preview.14")
-        integrations = IntegrationStatus(claudeHooks: true, claudeStatusLine: true, codexHooks: true, claudePresent: true, codexPresent: true)
+        integrations = IntegrationStatus(claudeHooks: true, claudeStatusLine: true, codexHooks: true,
+                                         agyHooks: true, agyStatusLine: true,
+                                         claudePresent: true, codexPresent: true, agyPresent: true)
     }
 
     func disconnectForDemo() {
-        integrations = IntegrationStatus(claudePresent: true, codexPresent: true)
+        integrations = IntegrationStatus(claudePresent: true, codexPresent: true, agyPresent: true)
         claudeUsage = nil
+        agyUsage = nil
     }
 }
 

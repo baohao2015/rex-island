@@ -97,6 +97,90 @@ func usageTests() {
     // A new day starts from zero.
     scanner.scan(now: RexParse.date("2026-11-17T08:00:00+08:00")!, calendar: calendar)
     equal(scanner.claudeToday, TokenTotals())
+
+    // Antigravity CLI status snapshots: Gemini + 3P (non-Gemini) dual quota pools, remaining_fraction → usedPercent.
+    let agySnap1 = AgySessionStatus.parse(Data(#"""
+    {
+      "at": 1794833000,
+      "session_id": "conv-1",
+      "block": "b-agy-1",
+      "model": "Claude Opus 5.5 (High)",
+      "model_id": "claude-opus-5-5-high",
+      "context_used_percentage": 28.4,
+      "plan_tier": "Pro",
+      "conversation_title": "支持多模型额度",
+      "ai_credits": 120,
+      "quota": {
+        "gemini-5h": {"remaining_fraction": 0.85, "reset_in_seconds": 7200},
+        "gemini-weekly": {"remaining_fraction": 0.94, "reset_time": "2026-11-22T00:00:00Z"},
+        "3p-5h": {"remaining_fraction": 0.55, "reset_in_seconds": 3600},
+        "3p-weekly": {"remaining_fraction": 0.60, "reset_time": "2026-11-20T00:00:00Z"},
+        "disabled-bucket": {"remaining_fraction": 0.0, "disabled": true}
+      }
+    }
+    """#.utf8))
+    check(agySnap1 != nil, "agy snapshot parses")
+    equal(agySnap1?.modelFamily, .claude)
+    equal(agySnap1?.displayModel, "Claude Opus 5.5")
+    equal(agySnap1?.planTier, "Pro")
+    equal(agySnap1?.conversationTitle, "支持多模型额度")
+    equal(agySnap1?.aiCredits, 120)
+    equal(agySnap1?.pools.map(\.id), ["gemini", "3p"])
+    check(abs((agySnap1?.pools[0].window(.fiveHour)?.usedPercent ?? -1) - 15.0) < 0.01)
+    check(abs((agySnap1?.pools[0].window(.weekly)?.usedPercent ?? -1) - 6.0) < 0.01)
+    check(abs((agySnap1?.pools[1].window(.fiveHour)?.usedPercent ?? -1) - 45.0) < 0.01)
+    check(abs((agySnap1?.pools[1].window(.weekly)?.usedPercent ?? -1) - 40.0) < 0.01)
+
+    // Merging across Antigravity sessions keeps newest per (pool, span) and resets expired windows.
+    let agySnap2 = AgySessionStatus.parse(Data(#"""
+    {
+      "at": 1794833500,
+      "session_id": "conv-2",
+      "block": "b-agy-2",
+      "model": "GPT-OSS 120B (Medium)",
+      "model_id": "gpt-oss-120b-medium",
+      "quota": {
+        "3p-5h": {"remaining_fraction": 0.12, "reset_in_seconds": 600}
+      }
+    }
+    """#.utf8))!
+    equal(agySnap2.modelFamily, .gpt)
+    let mergedPools = AgySessionStatus.currentPools([agySnap1!, agySnap2], now: now)
+    equal(mergedPools.map(\.id), ["gemini", "3p"])
+    check(abs((mergedPools[0].window(.fiveHour)?.usedPercent ?? -1) - 15.0) < 0.01, "gemini pool kept from earlier session")
+    check(abs((mergedPools[1].window(.fiveHour)?.usedPercent ?? -1) - 88.0) < 0.01, "newer 3p 5h wins")
+    check(abs((mergedPools[1].window(.weekly)?.usedPercent ?? -1) - 40.0) < 0.01, "3p weekly kept from earlier session")
+
+    // Antigravity transcript scanner: reads hidden .system_generated/logs/transcript.jsonl, ignores transcript_full.jsonl,
+    // and separates Gemini vs non-Gemini (Claude / GPT) tokens today.
+    let agyBrain = root.appendingPathComponent("agy/brain")
+    let agyLogs = agyBrain.appendingPathComponent("conv-abc/.system_generated/logs")
+    try? FileManager.default.createDirectory(at: agyLogs, withIntermediateDirectories: true)
+    let agyTranscript = agyLogs.appendingPathComponent("transcript.jsonl")
+    let agyFull = agyLogs.appendingPathComponent("transcript_full.jsonl")
+    let agyLines = """
+    {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-16T10:00:00+08:00","content":"hi"}
+    {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-15T23:55:00+08:00","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":100,"output_tokens":50}
+    {"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-16T10:00:05+08:00","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":200,"output_tokens":30}
+    {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-16T10:05:00+08:00","model":"claude-opus-5-5-high","input_tokens":400,"cache_read_tokens":500,"output_tokens":60,"content":"已改成非 Gemini 兼容方案。"}
+    {"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-16T10:10:00+08:00","model":"gpt-oss-120b-medium","input_tokens":50,"cache_read_tokens":10,"output_tokens":20,"content":"补充了 GPT 模型测试。"}
+
+    """
+    append(agyLines, to: agyTranscript)
+    append(agyLines, to: agyFull)
+
+    let agyScanner = UsageScanner(
+        claudeRoot: root.appendingPathComponent("claude/projects"),
+        codexRoot: root.appendingPathComponent("codex/sessions"),
+        agyRoot: agyBrain
+    )
+    agyScanner.scan(now: scanNow, calendar: calendar)
+    equal(agyScanner.agyGeminiToday, TokenTotals(input: 100, output: 30, cacheRead: 200, cacheWrite: 0))
+    equal(agyScanner.agyThirdPartyToday, TokenTotals(input: 450, output: 80, cacheRead: 510, cacheWrite: 0))
+    equal(agyScanner.agyToday, TokenTotals(input: 550, output: 110, cacheRead: 710, cacheWrite: 0), "transcript_full.jsonl ignored")
+    equal(agyScanner.agyByFamily[.claude], TokenTotals(input: 400, output: 60, cacheRead: 500, cacheWrite: 0))
+    equal(agyScanner.agyByFamily[.gpt], TokenTotals(input: 50, output: 20, cacheRead: 10, cacheWrite: 0))
+    equal(UsageScanner.lastAgyAssistantMessage(at: agyTranscript.path), "补充了 GPT 模型测试。")
 }
 
 func formatTests() {
